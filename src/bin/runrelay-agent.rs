@@ -1,5 +1,8 @@
-use std::process::ExitCode;
-
-fn main() -> ExitCode {
-    runrelay::run(env!("CARGO_BIN_NAME"), "RunRelay compute agent")
+fn main() -> std::process::ExitCode {
+    std::hint::black_box(concat!(
+        "RUNRELAY_AGENT_RELEASE:",
+        env!("CARGO_PKG_VERSION"),
+        "\0"
+    ));
+    runrelay::agent_main()
 }

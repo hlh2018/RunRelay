@@ -1,8 +1,26 @@
 [package]
 name = "runrelay"
-version = "0.1.0"
+version = "0.4.1"
 edition = "2024"
 default-run = "runrelay"
 description = "Command-line tools for deploying and running jobs on remote machines"
 repository = "https://github.com/hlh2018/RunRelay"
 publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+process-wrap = { version = "11.1", default-features = false, features = ["std", "creation-flags", "process-group"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+ring = "0.17"
+semver = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_System_Threading"] }

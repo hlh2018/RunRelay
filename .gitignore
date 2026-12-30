@@ -1,5 +1,9 @@
 /target/
+/examples/relay-demo/target/
 /.runrelay/
+/local/
+/docs/local/
+/limits.json
 /config.toml
 .env
 .env.*
@@ -9,5 +13,10 @@
 *.key
 *.pem
 *.pfx
+*.der
+*.cer
+*.crt
+*.p12
+release.pub
 /.idea/
 /.vs/
