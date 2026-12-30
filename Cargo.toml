@@ -1,0 +1,8 @@
+[package]
+name = "runrelay"
+version = "0.1.0"
+edition = "2024"
+default-run = "runrelay"
+description = "Command-line tools for deploying and running jobs on remote machines"
+repository = "https://github.com/hlh2018/RunRelay"
+publish = false

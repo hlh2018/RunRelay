@@ -1,0 +1,13 @@
+/target/
+/.runrelay/
+/config.toml
+.env
+.env.*
+!.env.example
+*.log
+*.pdb
+*.key
+*.pem
+*.pfx
+/.idea/
+/.vs/
