@@ -28,7 +28,7 @@ RunRelay 是一个用 Rust 开发的远程任务工具。项目目标是让用�
 
 ## 本地运行
 
-使用近期稳定版 Rust 工具链（已验证 Rust 1.94.1，Windows MSVC 需安装 C++ 构建工具），在仓库根目录执行以下命令。依赖版本见 [Cargo.lock](Cargo.lock)。
+使用近期稳定版 Rust 工具链（已验证 Rust 1.101.0，Windows MSVC 需安装 C++ 构建工具），在仓库根目录执行以下命令。依赖版本见 [Cargo.lock](Cargo.lock)。
 
 ```sh
 cargo run -- --help
