@@ -10,19 +10,17 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub(crate) const ENTRY: &str = if cfg!(windows) { "app.exe" } else { "app" };
-
 #[derive(Args)]
 pub(crate) struct Build {
     /// Stable job ID, reused for retry and retrieval
     pub id: String,
-    /// Compile this Cargo binary locally in release mode
+    /// Compile this Cargo binary locally and keep the release executable filename
     #[arg(long, required_unless_present = "exe", conflicts_with = "exe")]
     bin: Option<String>,
     /// Cargo.toml to use with --bin
     #[arg(long, requires = "bin")]
     manifest_path: Option<PathBuf>,
-    /// Import an existing native executable
+    /// Import a native executable, keeping its filename without its local directory
     #[arg(long)]
     exe: Option<PathBuf>,
     /// Include one runtime dependency next to the executable (repeatable)
@@ -75,6 +73,15 @@ pub(crate) struct Manifest {
 }
 
 impl Manifest {
+    // Manifest order determines upload offsets, never which file to execute.
+    pub fn program(&self) -> Result<&Item> {
+        let mut programs = self.files.iter().filter(|item| item.role == Role::Program);
+        let program = programs.next().context("missing program entry")?;
+        ensure!(programs.next().is_none(), "multiple program entries");
+        ensure!(program.info.size > 0, "empty program");
+        Ok(program)
+    }
+
     pub fn validate(&self) -> Result<()> {
         files::job_id(&self.id)?;
         ensure!(
@@ -90,39 +97,57 @@ impl Manifest {
             "NUL in argument"
         );
         crate::results::validate_expected(&self.expected_outputs)?;
-        let mut names = HashSet::new();
-        for (i, item) in self.files.iter().enumerate() {
+        self.program()?;
+        let mut names = PackageNames::default();
+        for item in &self.files {
             let f = &item.info;
-            files::component(&f.name)?;
+            names.insert(item.role, &f.name)?;
             ensure!(
                 f.sha256.len() == 64 && f.sha256.bytes().all(|c| c.is_ascii_hexdigit()),
                 "invalid digest"
-            );
-            ensure!(
-                (i == 0) == (item.role == Role::Program),
-                "expected one entry point"
-            );
-            if i == 0 {
-                ensure!(f.name == ENTRY && f.size > 0, "invalid entry point");
-            } else {
-                allowed(&f.name)?;
-                if item.role == Role::Asset {
-                    ensure!(
-                        !matches!(f.name.to_ascii_lowercase().as_str(), "inputs" | "outputs"),
-                        "reserved directory"
-                    );
-                }
-            }
-            ensure!(
-                names.insert((item.role == Role::Input, f.name.to_lowercase())),
-                "duplicate file {}",
-                f.name
             );
         }
         ensure!(
             serde_json::to_vec(self)?.len() <= 512 * 1024,
             "manifest too large"
         );
+        Ok(())
+    }
+}
+
+// Both the local builder and the receiving Agent validate destinations before
+// using any manifest name as a path. Only inputs have a separate namespace.
+#[derive(Default)]
+struct PackageNames {
+    work: HashSet<String>,
+    inputs: HashSet<String>,
+}
+
+impl PackageNames {
+    fn insert(&mut self, role: Role, name: &str) -> Result<()> {
+        files::component(name)?;
+        allowed(name)?;
+        let key = name.to_lowercase();
+        let names = match role {
+            Role::Input => &mut self.inputs,
+            Role::Program | Role::Asset => {
+                ensure!(
+                    !matches!(key.as_str(), "inputs" | "outputs"),
+                    "reserved directory {name}"
+                );
+                &mut self.work
+            }
+        };
+        // On Windows Command tries "<program>.exe" first, even for absolute paths.
+        // Reserve it regardless of whether the program or the asset arrives first.
+        #[cfg(windows)]
+        if role == Role::Program && !key.ends_with(".exe") {
+            ensure!(
+                names.insert(format!("{key}.exe")),
+                "conflicting file {name}.exe"
+            );
+        }
+        ensure!(names.insert(key), "duplicate file {name}");
         Ok(())
     }
 }
@@ -261,17 +286,23 @@ pub(crate) fn build(home: &Path, options: Build) -> Result<Manifest> {
         "package already exists, use submit or choose another ID"
     );
     // Check user selections before invoking Cargo or copying a large binary.
+    let mut names = PackageNames::default();
+    let mut source = |role, path: PathBuf| -> Result<_> {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid filename")?;
+        names.insert(role, name)?;
+        check_source_path(&path)?;
+        if role == Role::Program {
+            check_program(&path)?;
+        }
+        Ok((role, name.to_owned(), path))
+    };
     let mut sources = Vec::new();
     for (role, paths) in [(Role::Asset, options.asset), (Role::Input, options.input)] {
-        for src in paths {
-            check_source_path(&src)?;
-            let name = src
-                .file_name()
-                .and_then(|s| s.to_str())
-                .context("invalid filename")?;
-            files::component(name)?;
-            allowed(name)?;
-            sources.push((role, name.to_owned(), src));
+        for path in paths {
+            sources.push(source(role, path)?);
         }
     }
     let exe = match options.exe {
@@ -281,8 +312,7 @@ pub(crate) fn build(home: &Path, options: Build) -> Result<Manifest> {
             options.manifest_path.as_deref(),
         )?,
     };
-    check_source_path(&exe)?;
-    check_program(&exe)?;
+    let program = source(Role::Program, exe)?;
     fs::create_dir_all(&packages)?;
     let tmp = tempfile::tempdir_in(&packages)?;
     let work = tmp.path().join("work");
@@ -295,8 +325,7 @@ pub(crate) fn build(home: &Path, options: Build) -> Result<Manifest> {
         args: options.args,
         expected_outputs: options.expected_outputs,
     };
-    sources.insert(0, (Role::Program, ENTRY.into(), exe));
-    for (role, name, src) in sources {
+    for (role, name, src) in std::iter::once(program).chain(sources) {
         let dir = if role == Role::Input {
             work.join("inputs")
         } else {

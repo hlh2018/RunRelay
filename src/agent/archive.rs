@@ -88,6 +88,28 @@ fn check_tree(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn move_expired(job: &Path, pending: &Path) -> Result<()> {
+    // Windows can briefly keep a child file open after the job has stopped.
+    // Only retry the rename, never republish history or repeat termination.
+    #[cfg(windows)]
+    for delay in [10, 20, 40, 80, 160] {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+        match fs::rename(job, pending) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if matches!(
+                    e.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(delay))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    fs::rename(job, pending).context("move expired job to pending deletion")
+}
+
 pub(super) fn finish(root: &Path, id: &str) -> Result<()> {
     files::job_id(id)?;
     let pending = root.join(format!("{PENDING}{id}"));
@@ -192,7 +214,7 @@ impl Job {
                 ensure!(files::metadata(&dir)?.is_dir(), "invalid history directory");
                 write_json(&dir.join(format!("{id}.json")), &h)?;
             }
-            fs::rename(&self.0, pending)?;
+            move_expired(&self.0, &pending)?;
         }
         finish(root, id)
     }

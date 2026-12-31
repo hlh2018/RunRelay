@@ -19,21 +19,27 @@ pub(crate) struct Cache {
 
 impl Cache {
     pub fn new(home: &Path, mib: u64) -> Result<Self> {
+        let cache = Self::prepare(home, mib)?;
+        cache.trim()?;
+        Ok(cache)
+    }
+
+    pub fn mib(&self) -> u64 {
+        self.limit >> 20
+    }
+
+    pub fn prepare(home: &Path, mib: u64) -> Result<Self> {
         let dir = home.join("cache");
         if mib != 0 {
             fs::create_dir_all(&dir)?;
             ensure!(files::metadata(&dir)?.is_dir(), "invalid cache directory");
         }
-        let cache = Self {
+        Ok(Self {
             dir,
             limit: mib
                 .checked_mul(1 << 20)
                 .ok_or_else(|| anyhow::anyhow!("invalid cache size"))?,
-        };
-        if mib > 0 {
-            cache.trim()?;
-        }
-        Ok(cache)
+        })
     }
 
     // Only called with validated manifests, under the agent's write lock.
@@ -75,7 +81,10 @@ impl Cache {
         self.trim()
     }
 
-    fn trim(&self) -> Result<()> {
+    pub fn trim(&self) -> Result<()> {
+        if self.limit == 0 {
+            return Ok(());
+        }
         let mut total = 0u64;
         let mut files = Vec::new();
         for entry in fs::read_dir(&self.dir)? {

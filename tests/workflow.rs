@@ -8,6 +8,8 @@ use std::process::{Child, Command, Output, Stdio};
 const CLIENT: &str = env!("CARGO_BIN_EXE_runrelay");
 const AGENT: &str = env!("CARGO_BIN_EXE_runrelay-agent");
 
+#[path = "workflow/entry.rs"]
+mod entry;
 #[path = "workflow/monitor.rs"]
 mod monitor;
 #[path = "workflow/projects.rs"]
@@ -79,10 +81,10 @@ fn build_only_stages_runtime_and_explicit_data() {
     assert_eq!(manifest["files"].as_array().unwrap().len(), 3);
     let package = root.join(".runrelay/client/packages/job1");
     let work = package.join("work");
-    assert!(
-        work.join(if cfg!(windows) { "app.exe" } else { "app" })
-            .is_file()
-    );
+    let name = format!("relay-demo{}", std::env::consts::EXE_SUFFIX);
+    assert_eq!(manifest["files"][0]["role"], "program");
+    assert_eq!(manifest["files"][0]["name"], name);
+    assert!(work.join(name).is_file());
     assert_eq!(fs::read_dir(&work).unwrap().count(), 3);
     assert_eq!(fs::read(work.join("library.dll")).unwrap(), b"test asset");
     assert_eq!(
@@ -234,8 +236,7 @@ impl Node {
         cli(root, &args_with_server)
     }
 
-    // Disconnect between real wire requests, without a final Start.
-    fn upload_prefix(&self, root: &Path, manifest: &Value, prefix: &[u8]) {
+    fn rpc(&self, root: &Path) -> impl FnMut(Value) -> Value {
         use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
         let dir = root.join(".runrelay/client");
         let mut roots = RootCertStore::empty();
@@ -259,7 +260,7 @@ impl Node {
         let conn =
             ClientConnection::new(config.into(), "runrelay.internal".try_into().unwrap()).unwrap();
         let mut stream = StreamOwned::new(conn, std::net::TcpStream::connect(&self.addr).unwrap());
-        let mut rpc = |message: Value| {
+        move |message: Value| {
             let bytes = serde_json::to_vec(&message).unwrap();
             stream
                 .write_all(&(bytes.len() as u32).to_be_bytes())
@@ -271,7 +272,12 @@ impl Node {
             let mut data = vec![0; u32::from_be_bytes(n) as usize];
             stream.read_exact(&mut data).unwrap();
             serde_json::from_slice::<Value>(&data).unwrap()
-        };
+        }
+    }
+
+    // Disconnect between real wire requests, without a final Start.
+    fn upload_prefix(&self, root: &Path, manifest: &Value, prefix: &[u8]) {
+        let mut rpc = self.rpc(root);
         let begin = json!({"op":"begin","manifest":manifest});
         let accepted = rpc(begin.clone());
         assert_eq!(accepted["offsets"][0], 0, "{accepted}");

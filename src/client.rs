@@ -35,7 +35,7 @@ pub(crate) fn submit(home: &Path, server: &str, retries: u8, id: String) -> Resu
         .create(true)
         .truncate(false)
         .write(true)
-        .open(locks.join(&manifest.files[0].info.sha256))?;
+        .open(locks.join(&manifest.program()?.info.sha256))?;
     lock.lock()?;
     let begin = Request::Begin { manifest };
     Session::new(home, server, retries)?.with_retry(|conn| deploy(conn, &begin, &id, &sources))

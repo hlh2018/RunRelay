@@ -74,9 +74,14 @@ impl State {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Request {
     AgentStatus,
+    SetLimits {
+        max_jobs: Option<usize>,
+        cache_mib: Option<u64>,
+        job_retention_days: Option<u64>,
+    },
     SetJobRetention {
         #[serde(deserialize_with = "Deserialize::deserialize")]
-        job_retention_days: Option<u16>,
+        job_retention_days: Option<u64>,
     },
     Stage {
         ticket: crate::update::Ticket,

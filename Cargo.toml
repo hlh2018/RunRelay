@@ -1,6 +1,6 @@
 [package]
 name = "runrelay"
-version = "0.4.1"
+version = "0.6.1"
 edition = "2024"
 default-run = "runrelay"
 description = "Command-line tools for deploying and running jobs on remote machines"
@@ -20,7 +20,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
+zip = { version = "9.10.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8.1"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading"] }

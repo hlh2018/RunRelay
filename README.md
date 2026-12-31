@@ -23,8 +23,9 @@ RunRelay 是一个用 Rust 开发的远程任务工具。项目目标是让用�
 | --- | --- |
 | `runrelay` | 开发机客户端，提供 `init`、`build`、`run`、`submit`、`status`、`inspect`、`wait`、`logs`、`fetch` |
 | `runrelay-agent` | 计算节点执行端，提供 `init`、`serve` 和 [Windows 服务管理](#windows-服务与升级) |
+| `runrelay-bootstrap` | 可选的 [Windows 升级服务启动器](docs/node.md#windows-签名升级)，提供 `check` 和 `install` |
 
-两个程序都支持 `--help`、`--version` 和 `info`。直接运行会显示帮助并退出。`info` 只显示当前程序的版本和本地平台信息。开发中的命令以本次构建的 `--help` 和实际测试为准。
+三个程序都支持 `--help`、`--version` 和 `info`。直接运行会显示帮助并退出。`info` 只显示当前程序的版本和本地平台信息。开发中的命令以本次构建的 `--help` 和实际测试为准。
 
 ## 本地运行
 
@@ -34,15 +35,16 @@ RunRelay 是一个用 Rust 开发的远程任务工具。项目目标是让用�
 cargo run -- --help
 cargo run -- info
 cargo run --bin runrelay-agent -- info
+cargo run --bin runrelay-bootstrap -- info
 ```
 
-构建两个发布版本的可执行文件。
+构建发布版的可执行文件。
 
 ```sh
 cargo build --locked --release --bins
 ```
 
-Windows 上的输出文件为 `target/release/runrelay.exe` 和 `target/release/runrelay-agent.exe`。
+Windows 下的 `target/release/` 包含 `runrelay.exe`、`runrelay-agent.exe` 和 `runrelay-bootstrap.exe`。仅开发机需要客户端。计算节点启用签名升级时才需要启动器。
 
 ## Windows 快速验证
 
@@ -100,7 +102,11 @@ $data = 'C:\RunRelay\data'
 & $agent --json service status
 ```
 
-安装会验证证书和密钥、记录绝对路径，遇到同名服务会拒绝覆盖。服务名为 `RunRelayAgent`，使用 `LocalService` 和独立服务 SID，延迟自动启动，异常崩溃后由 Windows 安排 5 秒后重启。安装不修改 ACL 或防火墙。首次启动前，给 `NT SERVICE\RunRelayAgent` 授予程序和目录的读取执行权限、配对证书和私钥的读取权限、`jobs` 和 `cache` 及子项的修改权限、`agent.lock` 和 `service.log` 的读写权限。预先创建缺少的目录和空文件，避免授予整个安装目录写权限。
+安装会验证证书和密钥、记录绝对路径，遇到同名服务会拒绝覆盖。服务名为 `RunRelayAgent`，使用 `LocalService` 和独立服务 SID，延迟自动启动，异常崩溃后由 Windows 安排 5 秒后重启。
+
+0.4.2 起，`service install` 会创建或校验 `<home>/limits.json`，仅给 `NT SERVICE\RunRelayAgent` 增补该文件的读写权限。安装不会修改其他文件的 ACL 或防火墙。已有服务升级前请按[本地配置与旧版迁移](docs/node.md#本地配置与旧版迁移)补一次文件权限。
+
+首次启动前，给该服务 SID 授予程序和目录的读取执行权限、配对证书和私钥的读取权限、`jobs` 和 `cache` 及子项的修改权限、`agent.lock` 和 `service.log` 的读写权限。预先创建缺少的目录和空文件，避免授予整个安装目录写权限。
 
 ```powershell
 & $agent service start
@@ -111,24 +117,34 @@ $data = 'C:\RunRelay\data'
 
 未启用签名升级时，手工升级前暂停提交，核对待部署版本及文件哈希。停止服务并确认进程退出，备份旧 EXE，保持原路径和文件权限替换程序。再启动服务，核对节点上的 `--version`、服务状态和监听进程，从开发机查询已有任务。失败时停服并换回备份。兼容升级无需重复注册或重新生成证书。0.2.0 沿用 0.1.0 的传输协议、任务文件布局和日志游标。
 
-0.3.0 起可选择注册独立的 `RunRelayUpdater`，使用第二份相同的 Agent 程序。首次在服务器配置后，开发机可通过 `runrelay agent upgrade --exe PATH` 发起签名升级，使用 `runrelay agent rollback` 回滚。开发机不注册服务。已有整任务清理记录时不要降级到无法识别历史编号的旧版 Agent。
+0.5.1 起，独立的 `updater/runrelay-bootstrap.exe` 托管 `RunRelayUpdater` 服务。原有节点按[迁移说明](docs/node.md#从旧升级服务迁移)切换服务路径，原来的 `RunRelayAgent` 服务和配对信息保持不变。首次在服务器配置后，开发机可通过 `runrelay agent upgrade --exe PATH` 发起签名升级，使用 `runrelay agent rollback` 回滚。开发机不注册服务。已有整任务清理记录时不要降级到无法识别历史编号的旧版 Agent。
 
-### 任务保留期
+0.5.0 起，安装[固定启动器](docs/node.md#windows-签名升级)后可以从开发机创建签名整包、预览变更、升级和回滚 Agent 与 Updater。相同程序只传一份，已有组件可复用。切换主程序时服务会等待已接收的计算结束并重启。
 
-0.4.1 起，整任务模式默认从 Agent 首次受理请求的 `created_at_ms` 起保留 30 天。所有状态使用同一期限，完成、重试和回收都不会延长。**未下载的结果也会删除，仍在计算的任务会被停止并在确认退出后清理。** 清理范围包括整个任务目录、标准流、程序自己的日志和临时文件。共享的程序磁盘缓存（默认 4096 MiB）单独管理。
+```powershell
+runrelay --json agent package --exe .\target\release\runrelay-agent.exe --out server.zip
+runrelay --json agent upgrade --package server.zip --dry-run
+runrelay --json agent upgrade --package server.zip
+```
 
-已有 `log_retention_days` 或 `fetched_retention_days` 的节点升级后沿用旧策略。可在开发机切换，影响该节点所有任务。先核对节点和待保留的诊断文件。
+### 节点配置与任务保留期
+
+0.4.2 起，新节点默认 `job_retention_days = 0`，**不自动清理任务**。设置正整数后，从 Agent 首次受理请求的 `created_at_ms` 起计时，一天为 24 小时。所有状态使用同一期限，完成、重试和回收都不会延长。到期会删除未下载的结果，仍在计算的任务会被停止并在确认退出后清理。清理范围包括整个任务目录、标准流、程序自己的日志和临时文件。共享的程序磁盘缓存（默认 4096 MiB）单独管理。
+
+并发、缓存和保留期统一保存在 `<home>/limits.json`。首次启动会合并并移除旧的 `jobs/.retention.json`，保留原有显式设置。仅设置过 `log_retention_days` 或 `fetched_retention_days` 的节点继续沿用分项清理。0.5.0 起支持在线调整三项设置。下面将并发设为 3 路，缓存设为 4096 MiB，节点全部任务的保留期设为 7 天。先核对节点和待保留的诊断文件。
 
 ```powershell
 runrelay --json agent status
-runrelay --json agent config set --job-retention-days 30
+runrelay --json agent config set --max-jobs 3 --cache-mib 4096 --job-retention-days 7
 ```
 
-允许 `7`、`30`、`90` 或 `never`。设置持久化，无须重启。运行中的任务持续检查期限，其余目录在启动时和此后每小时检查。变更前请核对长时间运行的任务并及时取回结果。详见[节点设置与升级](docs/node.md)。
+将 `--job-retention-days` 改成 `0` 可关闭清理。新版允许自定整数天数，仍接受 `never` 和 `null`。远程设置持久化，无须重启。运行中的任务持续检查期限，其余目录在启动时和此后每小时检查。变更前请核对长时间运行的任务并及时取回结果。详见[节点设置与升级](docs/node.md)。
 
 ### 运行自己的程序
 
 推荐按[计算程序输入输出约定 v1](docs/program-io.md)接入。0.3.1 起，`run` 和 `build` 支持重复指定 `--expect-output 相对路径`。缺少必需结果时即使进程返回 0，任务也会标记失败。
+
+从 0.6.0 起，`build` 和 `run` 默认保留可执行文件名，`submit` 按已打包的清单启动。比如 `--exe .\dist\solver.exe` 在 Windows 任务管理器的“详细信息”里显示为 `solver.exe`。同名任务各用自己的 `jobs/<id>/work/`，按任务 ID 区分。`--bin` 使用 Cargo 实际生成的文件名。两种方式都只记录文件名，省略本机目录。
 
 下面假定 `runrelay` 已在 PATH 中。用 `--exe` 导入本机已编译的程序，也可改用 `--bin` 选择 Cargo 目标。`--asset` 和 `--input` 均可重复，每次指定一个普通文件。不会扫描源码目录。工具会过滤常见源码、私钥和调试文件，提交前仍需审核清单、参数及文件内容。
 
@@ -142,6 +158,14 @@ runrelay --json fetch calc-042 --out .\results\calc-042
 ```
 
 工作目录中，入口程序与依赖放在一起。0.3.2 起计算接口使用小写环境变量。`runrelay_input_dir` 和 `runrelay_output_dir` 始终指向目录。恰好一个输入时可直接读 `runrelay_input_file`，恰好一个必需结果时可直接写 `runrelay_output_file`。日志写入标准输出或标准错误，及时刷新。主进程退出前应写完并关闭所有结果文件。
+
+### 升级到保留原文件名的版本
+
+1. 暂停新提交，等当前计算结束后，先[升级节点 Agent 和 Updater](docs/node.md#创建和部署整包)。原名包要求 Agent 至少为 0.6.0，建议整包使用 0.6.1 或更高版本，以便 [Updater 在重启后正确完成清理](docs/node.md#回滚与恢复)。已有的独立启动器可继续使用。
+2. 更新开发机上的 `runrelay`，用 `runrelay --json agent status` 核对目标节点及版本。
+3. 更新各项目打包脚本。将实际程序传给 `--exe`，去掉预先改名为 `app.exe` 的步骤及重复打包入口的 `--asset`。从 `files` 中查找唯一的 `role` 为 `program` 的条目，核对 `name` 和摘要后再提交。已直接传原文件且没有固定名称检查的脚本无需修改。
+
+旧包照原清单运行，入口仍可叫 `app.exe` 或 `app`。重试使用原编号和原包。要改用原名重新计算时，换新任务 ID 打包。运行中的任务和已归档的记录都保持原样。
 
 ### 查看和接手任务
 

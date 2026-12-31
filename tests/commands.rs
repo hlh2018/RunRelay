@@ -1,8 +1,12 @@
 use std::process::Command;
 
-const PROGRAMS: [(&str, &str); 2] = [
+const PROGRAMS: [(&str, &str); 3] = [
     ("runrelay", env!("CARGO_BIN_EXE_runrelay")),
     ("runrelay-agent", env!("CARGO_BIN_EXE_runrelay-agent")),
+    (
+        "runrelay-bootstrap",
+        env!("CARGO_BIN_EXE_runrelay-bootstrap"),
+    ),
 ];
 
 #[test]

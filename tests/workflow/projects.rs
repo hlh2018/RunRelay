@@ -72,6 +72,13 @@ fn same_named_inputs_and_program_revisions_are_isolated() {
             success(node.call(root, &["wait", id]))["status"],
             "succeeded"
         );
+        let image = fs::read_to_string(work.join("image.txt")).unwrap();
+        let expected = work.join(format!("adapter{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(Path::new(&image).file_name(), expected.file_name());
+        assert_eq!(
+            Path::new(&image).canonicalize().unwrap(),
+            expected.canonicalize().unwrap()
+        );
         let log = success(node.call(root, &["logs", id]));
         assert_eq!(
             log["text"],

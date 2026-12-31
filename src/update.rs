@@ -22,6 +22,11 @@ use std::{
 use tempfile::NamedTempFile;
 
 #[cfg(windows)]
+pub(crate) mod bootstrap;
+mod bundle;
+#[cfg(windows)]
+mod slot;
+#[cfg(windows)]
 pub(crate) mod worker;
 
 #[derive(Subcommand)]
@@ -35,23 +40,53 @@ pub(crate) enum Action {
     Config(Config),
     /// Create a separate release signing key locally (copy only release.pub)
     Keygen,
-    /// Sign a newer agent executable and wait for Windows service restart
-    Upgrade {
+    /// Create a signed server ZIP locally (no network connection)
+    Package {
         #[arg(long)]
         exe: PathBuf,
+        /// Optional distinct updater build. Defaults to the same dual-role binary
+        #[arg(long)]
+        updater: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
     },
-    /// Sign a request to restore the previous agent
+    /// Upgrade a single agent or both server components
+    Upgrade {
+        #[arg(long, required_unless_present = "package", conflicts_with = "package")]
+        exe: Option<PathBuf>,
+        #[arg(long)]
+        package: Option<PathBuf>,
+        /// Verify and compare locally without uploading or restarting
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Sign a request to restore the previous server release
     Rollback,
 }
 
 #[derive(Subcommand)]
 pub(crate) enum Config {
-    /// Set retention for all jobs. Overdue running jobs will be stopped
+    /// Adjust live limits. Shorter retention can stop overdue jobs
     Set {
-        /// Days since first submission for every job, including running jobs, or never
-        #[arg(long, value_parser = ["7", "30", "90", "never", "null"])]
-        job_retention_days: String,
+        /// Whole days from first submission, including running jobs. 0 disables cleanup (also never or null)
+        #[arg(long, value_parser = parse_days)]
+        job_retention_days: Option<u64>,
+        /// Concurrent computations (1 to 1024)
+        #[arg(long)]
+        max_jobs: Option<usize>,
+        /// Shared program cache in MiB (0 disables it)
+        #[arg(long)]
+        cache_mib: Option<u64>,
     },
+}
+
+fn parse_days(value: &str) -> Result<u64, String> {
+    match value {
+        "never" | "null" => Ok(0),
+        _ => value
+            .parse()
+            .map_err(|_| "expected 0 or a positive whole number of days".into()),
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -64,6 +99,12 @@ struct Build {
 pub(crate) struct Record {
     current: Build,
     previous: Option<Build>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updater: Option<Build>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_updater: Option<Build>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bootstrap: Option<Build>,
     challenge: String,
     pending: bool,
     error: Option<String>,
@@ -74,11 +115,23 @@ struct Plan {
     source: String,
     target: Build,
     rollback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundle: Option<Box<bundle::Change>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Ticket {
     plan: Plan,
     signature: String,
+}
+
+#[cfg(windows)]
+fn challenge() -> Result<String> {
+    use ring::rand::SecureRandom;
+    let mut nonce = [0; 32];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| anyhow!("nonce generation failed"))?;
+    Ok(encode(&nonce))
 }
 
 const MAX: u64 = 64 << 20;
@@ -91,20 +144,23 @@ fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
 }
 
 fn describe(bytes: &[u8]) -> Result<Build> {
-    const TAG: &[u8] = b"RUNRELAY_AGENT_RELEASE:";
+    describe_role(bytes, b"RUNRELAY_AGENT_RELEASE:")
+}
+
+fn describe_role(bytes: &[u8], tag: &[u8]) -> Result<Build> {
     let version = bytes
-        .windows(TAG.len())
+        .windows(tag.len())
         .enumerate()
-        .filter(|(_, tag)| *tag == TAG)
+        .filter(|(_, candidate)| *candidate == tag)
         .find_map(|(i, _)| {
-            let tail = &bytes[i + TAG.len()..];
+            let tail = &bytes[i + tag.len()..];
             let end = tail.iter().take(80).position(|c| *c == 0)?;
             std::str::from_utf8(&tail[..end])
                 .ok()?
                 .parse::<semver::Version>()
                 .ok()
         })
-        .context("missing RunRelay agent version")?;
+        .context("missing RunRelay executable version marker")?;
     Ok(Build {
         version: version.to_string(),
         size: bytes.len() as u64,
@@ -113,7 +169,11 @@ fn describe(bytes: &[u8]) -> Result<Build> {
 }
 
 fn message(plan: &Plan) -> Result<Vec<u8>> {
-    let mut data = b"RunRelay agent deployment v1\0".to_vec();
+    let mut data = if plan.bundle.is_some() {
+        b"RunRelay server deployment v2\0".to_vec()
+    } else {
+        b"RunRelay agent deployment v1\0".to_vec()
+    };
     data.extend(serde_json::to_vec(plan)?);
     Ok(data)
 }
@@ -156,6 +216,13 @@ fn verify(home: &Path, ticket: &Ticket, state: &Record) -> Result<()> {
     ensure!(
         (1..=MAX).contains(&plan.target.size),
         "invalid release size"
+    );
+    if let Some(change) = &plan.bundle {
+        return change.verify(state, plan);
+    }
+    ensure!(
+        state.updater.is_none(),
+        "use a package-aware client with this bootstrap"
     );
     if plan.rollback {
         ensure!(
@@ -202,13 +269,11 @@ pub(crate) fn stage(home: &Path, ticket: Ticket, offset: u64, data: &str) -> Res
         );
         return Ok(next);
     }
-    if plan.rollback {
-        ensure!(next == 0, "rollback has no payload");
+    let size = bundle::transfer_size(plan, state.updater.as_ref());
+    if size == 0 {
+        ensure!(next == 0, "release needs no payload");
     } else {
-        ensure!(
-            !data.is_empty() && next <= plan.target.size,
-            "invalid release chunk"
-        );
+        ensure!(!data.is_empty() && next <= size, "invalid release chunk");
         if offset == 0 {
             let mut file = NamedTempFile::new_in(&dir)?;
             file.write_all(&data)?;
@@ -222,13 +287,10 @@ pub(crate) fn stage(home: &Path, ticket: Ticket, offset: u64, data: &str) -> Res
             );
             file.write_all(&data)?;
         }
-        if next < plan.target.size {
+        if next < size {
             return Ok(next);
         }
-        ensure!(
-            describe(&read(&candidate, MAX)?)? == plan.target,
-            "bad release digest"
-        );
+        bundle::validate_payload(plan, state.updater.as_ref(), &read(&candidate, size)?)?;
     }
     files::write_json(&request, &ticket)?;
     Ok(next)
@@ -242,6 +304,9 @@ fn query(session: &mut Session) -> Result<Value> {
 }
 
 pub(crate) fn execute(action: Action, home: &Path, server: &str, retries: u8) -> Result<Value> {
+    if let Action::Package { exe, updater, out } = action {
+        return bundle::create(home, &exe, updater.as_deref().unwrap_or(&exe), &out);
+    }
     if matches!(action, Action::Keygen) {
         return keygen(home);
     }
@@ -250,14 +315,47 @@ pub(crate) fn execute(action: Action, home: &Path, server: &str, retries: u8) ->
     match action {
         Action::Version => return Ok(json!({"version":report["version"]})),
         Action::Status => return Ok(report),
-        Action::Config(Config::Set { job_retention_days }) => {
+        Action::Config(Config::Set {
+            job_retention_days,
+            max_jobs,
+            cache_mib,
+        }) => {
+            if max_jobs.is_some() || cache_mib.is_some() {
+                ensure!(
+                    report["live_limits"] == true,
+                    "upgrade agent to 0.5.0 for live limits"
+                );
+                let Reply::AgentStatus { report } = session.call(Request::SetLimits {
+                    max_jobs,
+                    cache_mib,
+                    job_retention_days,
+                })?
+                else {
+                    bail!("expected updated limits")
+                };
+                ensure!(
+                    max_jobs.is_none_or(|v| report["max_jobs"] == v)
+                        && cache_mib.is_none_or(|v| report["cache_mib"] == v)
+                        && job_retention_days.is_none_or(|v| report["job_retention_days"] == v
+                            && report["retention_mode"] == "jobs"),
+                    "agent did not confirm settings"
+                );
+                return Ok(report);
+            }
+            let job_retention_days = job_retention_days
+                .context("specify --max-jobs, --cache-mib or --job-retention-days")?;
             ensure!(
                 report.get("job_retention_basis").is_some(),
                 "agent does not support retention from submission, upgrade first"
             );
-            let days = match job_retention_days.as_str() {
-                "never" | "null" => None,
-                s => Some(s.parse()?),
+            let days = match job_retention_days {
+                n if report["job_retention_any_days"] == true => Some(n),
+                // 0.4.1 only accepts fixed presets and explicit null.
+                0 => None,
+                7 | 30 | 90 => Some(job_retention_days),
+                _ => bail!(
+                    "this agent only supports 0, 7, 30 or 90 days. Upgrade for custom retention"
+                ),
             };
             let Reply::AgentStatus { report } = session.call(Request::SetJobRetention {
                 job_retention_days: days,
@@ -281,31 +379,24 @@ pub(crate) fn execute(action: Action, home: &Path, server: &str, retries: u8) ->
         !state.pending && report["version"] == state.current.version,
         "update pending or version mismatch"
     );
-    let (payload, target, rollback) = match action {
-        Action::Upgrade { exe } => {
-            let bytes = read(&exe, MAX)?;
-            let build = describe(&bytes)?;
-            (bytes, build, false)
-        }
-        Action::Rollback => (
-            Vec::new(),
-            state.previous.clone().context("no previous build")?,
-            true,
-        ),
-        _ => unreachable!(),
-    };
-    let plan = Plan {
-        source: state.current.sha256.clone(),
-        challenge: state.challenge.clone(),
-        target: target.clone(),
-        rollback,
-    };
+    let (plan, payload, dry_run) = bundle::prepare(home, action, &state)?;
+    let target = plan.target.clone();
+    let expected_updater = plan.bundle.as_ref().map(|b| b.target.clone());
+    let summary = json!({"agent":target,"updater":expected_updater,"agent_changed":target!=state.current,
+        "updater_changed":expected_updater!=state.updater,"upload_bytes":payload.len(),"dry_run":dry_run,
+        "rollback":plan.rollback});
+    if dry_run && target == state.current && expected_updater == state.updater {
+        return Ok(summary);
+    }
     let signer = pair(&read(&home.join("release.key"), 4096)?)?;
     let ticket = Ticket {
         signature: encode(signer.sign(&message(&plan)?).as_ref()),
         plan,
     };
     verify(home, &ticket, &state)?;
+    if dry_run {
+        return Ok(summary);
+    }
     session
         .with_retry(|conn| {
             let mut offset = 0usize;
@@ -331,16 +422,19 @@ pub(crate) fn execute(action: Action, home: &Path, server: &str, retries: u8) ->
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(120) {
         thread::sleep(Duration::from_millis(800));
-        if let Ok(report) = query(&mut Session::new(home, server, 0)?) {
+        if let Ok(mut report) = query(&mut Session::new(home, server, 0)?) {
             let latest: Record = serde_json::from_value(report["update"].clone())?;
             if !latest.pending && latest.challenge != state.challenge {
                 if let Some(error) = latest.error {
                     bail!("update failed: {error}")
                 }
                 ensure!(
-                    latest.current == target && report["version"] == target.version,
+                    latest.current == target
+                        && latest.updater == expected_updater
+                        && report["version"] == target.version,
                     "unexpected installed build"
                 );
+                report["deployment"] = summary;
                 return Ok(report);
             }
         }
@@ -364,6 +458,9 @@ mod tests {
         let mut state = Record {
             current: current.clone(),
             previous: None,
+            updater: None,
+            previous_updater: None,
+            bootstrap: None,
             challenge: "unique".into(),
             pending: false,
             error: None,
@@ -374,6 +471,7 @@ mod tests {
             source: current.sha256.clone(),
             target: describe(data).unwrap(),
             rollback: false,
+            bundle: None,
         };
         let signed = |plan: Plan| Ticket {
             signature: encode(signer.sign(&message(&plan).unwrap()).as_ref()),

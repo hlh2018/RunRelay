@@ -1,5 +1,5 @@
-//! Windows SCM adapter. Only the dispatcher runs the agent; management commands
-//! never open an agent directory for writing or start a second console server.
+//! Windows SCM adapter. Only installation provisions limits.json. Only the
+//! dispatcher runs the agent.
 use crate::{agent, print_item, transport};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
@@ -29,9 +29,12 @@ const ACCOUNT: &str = r"NT AUTHORITY\LocalService";
 const NOT_FOUND: i32 = 1060; // ERROR_SERVICE_DOES_NOT_EXIST
 const TIMEOUT: Duration = Duration::from_secs(60);
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Subcommand)]
 pub(crate) enum Action {
-    /// Register this executable with an existing paired home (administrator)
+    /// Register and grant the service read/write access to limits.json (administrator)
     Install {
         #[arg(long, value_parser = address, default_value = "127.0.0.1:7643")]
         listen: SocketAddr,
@@ -85,7 +88,45 @@ fn install(home: &Path, listen: SocketAddr) -> Result<Service> {
         account_name: Some(ACCOUNT.into()),
         account_password: None,
     };
-    register(info)
+    let service = register(info)?;
+    if let Err(error) = grant_limits(home, &format!(r"NT SERVICE\{NAME}")) {
+        service
+            .delete()
+            .context("limits.json setup failed and service rollback failed")?;
+        return Err(error.context("configure access to limits.json"));
+    }
+    Ok(service)
+}
+
+fn grant_limits(home: &Path, principal: &str) -> Result<()> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    ensure!(crate::files::metadata(home)?.is_dir(), "invalid Agent home");
+    crate::scheduler::Limits::prepare(home)?;
+    // Resolve the utility independently of the elevated caller's working
+    // directory and PATH. Don't replace existing grants or inherit to children.
+    let mut buf = [0u16; 260];
+    // SAFETY: buf is writable for the supplied number of UTF-16 code units.
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    ensure!(
+        len > 0 && len < buf.len(),
+        "cannot find Windows system directory"
+    );
+    let system = PathBuf::from(OsString::from_wide(&buf[..len]));
+    let output = std::process::Command::new(system.join("icacls.exe"))
+        .arg(std::path::absolute(home)?.join("limits.json"))
+        .arg("/grant")
+        .arg(format!("{principal}:(R,W)"))
+        .arg("/L")
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "grant limits.json read/write access to {principal} failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
 }
 
 pub(crate) fn register(info: ServiceInfo) -> Result<Service> {

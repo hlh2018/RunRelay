@@ -174,6 +174,53 @@ fn entry<T: Parser>(run: impl FnOnce(T) -> Result<ExitCode>) -> ExitCode {
     }
 }
 
+#[derive(Parser)]
+#[command(
+    name = "runrelay-bootstrap",
+    version,
+    about = "Fixed launcher for RunRelayUpdater on Windows"
+)]
+struct Bootstrap {
+    #[cfg(windows)]
+    #[arg(long, global = true, env = "RUNRELAY_AGENT_HOME")]
+    home: Option<PathBuf>,
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    action: BootstrapCommand,
+}
+
+#[derive(Subcommand)]
+enum BootstrapCommand {
+    /// Show version and local platform
+    Info,
+    /// Check installed program files and protected state without executing the updater
+    #[cfg(windows)]
+    Check,
+    /// Register the RunRelayUpdater service (administrator, fresh installation only)
+    #[cfg(windows)]
+    Install,
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Run,
+}
+
+pub fn bootstrap_main() -> ExitCode {
+    entry(|cli: Bootstrap| {
+        match cli.action {
+            BootstrapCommand::Info => info("runrelay-bootstrap", cli.json),
+            #[cfg(windows)]
+            action => {
+                let home = cli
+                    .home
+                    .ok_or_else(|| anyhow::anyhow!("specify the server directory with --home"))?;
+                update::bootstrap::execute(action, &home, cli.json)?;
+            }
+        }
+        Ok(ExitCode::SUCCESS)
+    })
+}
+
 pub fn client_main() -> ExitCode {
     entry(|cli: Client| {
         let session = || transport::Session::new(&cli.home, &cli.server, cli.retries);

@@ -194,6 +194,8 @@ fn cleanup_requires_full_verified_fetch_and_preserves_cache_and_logs() {
     let file = info["results"][0]["name"].as_str().unwrap();
     let saved = home.join("jobs/saved");
     let work = saved.join("work");
+    let program = work.join(format!("relay-demo{}", std::env::consts::EXE_SUFFIX));
+    assert!(program.is_file());
     fs::write(work.join("custom.log"), "other").unwrap();
     let conflict = root.join("blocked").join(file);
     fs::create_dir_all(conflict.parent().unwrap()).unwrap();
@@ -232,11 +234,7 @@ fn cleanup_requires_full_verified_fetch_and_preserves_cache_and_logs() {
     assert!(work.join("custom.log").is_file());
     assert!(!work.join("inputs/sample.txt").exists());
     assert!(!work.join("outputs").join(file).exists());
-    assert!(
-        !work
-            .join(if cfg!(windows) { "app.exe" } else { "app" })
-            .exists()
-    );
+    assert!(!program.exists());
     assert!(home.join("cache").join(sha).is_file());
     assert!(!node.call(root, &["fetch", "saved"]).status.success());
     assert_eq!(

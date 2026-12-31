@@ -1,5 +1,5 @@
 use crate::files::{self, read_json, write_json};
-use crate::package::{self, ENTRY, Manifest};
+use crate::package::{self, Manifest};
 use crate::protocol::{Reply, Request, State, Status, decode, encode, now};
 use crate::{
     cache::{Cache, Stats},
@@ -69,11 +69,12 @@ pub(crate) fn serve(home: &Path, listen: &str, runtime: &impl Runtime) -> Result
         .open(home.join("agent.lock"))?;
     lock.try_lock().context("agent directory already in use")?;
     let jobs = home.canonicalize()?.join("jobs");
-    let limits = Limits::load(home)?;
     fs::create_dir_all(&jobs)?;
-    let policy = Policy::load(&jobs, &limits)?;
+    ensure!(files::metadata(&jobs)?.is_dir(), "invalid jobs directory");
+    let limits = Limits::load(home)?;
+    let policy = limits.policy();
+    let cache = Arc::new(Mutex::new(Cache::new(home, limits.cache_mib)?));
     let scheduler = Scheduler::new(limits, policy);
-    let cache = Arc::new(Cache::new(home, scheduler.limits.cache_mib)?);
     let mut queued = Vec::new();
     let _cleanup = retention::start(&jobs, &scheduler, runtime)?;
     let mut unavailable = HashSet::new();
@@ -109,7 +110,7 @@ pub(crate) fn serve(home: &Path, listen: &str, runtime: &impl Runtime) -> Result
         queued.sort_by_key(|(created, id, _)| (*created, id.clone()));
         for (_, id, job) in queued {
             let active = gate.lock().unwrap().as_ref().unwrap().clone();
-            if let Err(err) = job.start(active, &ready_pool, &ready_cache, true) {
+            if let Err(err) = job.start(active, &ready_pool, &ready_cache.lock().unwrap(), true) {
                 runtime.warning(&id, &format!("could not recover queued job: {err:#}"));
             }
         }
@@ -131,21 +132,54 @@ pub(crate) fn serve(home: &Path, listen: &str, runtime: &impl Runtime) -> Result
             ensure!(guard.is_some(), "agent stopping");
             Ok::<_, anyhow::Error>(guard)
         };
-        let report = |current: Policy| -> Result<Reply> {
-            let (running, queued) = scheduler.counts();
+        let report = |current: Policy| -> Result<serde_json::Value> {
+            let (running, queued, max_jobs) = scheduler.counts();
             let mut report = json!({
                 "io_version":1,"version":env!("CARGO_PKG_VERSION"),"running":running,"queued":queued,
-                "max_jobs":scheduler.limits.max_jobs,"cache_mib":scheduler.limits.cache_mib,
+                "max_jobs":max_jobs,"cache_mib":cache.lock().unwrap().mib(),"live_limits":true,
                 "update":update::status(&node)?
             });
             current.report(&mut report);
-            Ok(Reply::AgentStatus { report })
+            Ok(report)
         };
-        if let Request::SetJobRetention { job_retention_days } = request {
+        let patch = match request {
+            Request::SetLimits {
+                max_jobs,
+                cache_mib,
+                job_retention_days,
+            } => Some((max_jobs, cache_mib, job_retention_days, false)),
+            Request::SetJobRetention { job_retention_days } => Some((
+                None,
+                None,
+                Some(job_retention_days.unwrap_or(0)),
+                job_retention_days.is_none(),
+            )),
+            _ => None,
+        };
+        if let Some((jobs, mib, days, legacy_null)) = patch {
+            ensure!(
+                jobs.is_some() || mib.is_some() || days.is_some(),
+                "empty settings patch"
+            );
             let mut current = scheduler.policy.write().unwrap();
             let _guard = writer()?;
-            current.set(&jobs, job_retention_days)?;
-            return report(*current);
+            let next = mib.map(|m| Cache::prepare(&node, m)).transpose()?;
+            let saved = scheduler.resize(jobs, || Limits::patch(&node, jobs, mib, days))?;
+            if days.is_some() {
+                *current = saved.policy();
+            }
+            if let Some(next) = next {
+                if let Err(err) = next.trim() {
+                    eprintln!("cache trim deferred: {err:#}");
+                }
+                *cache.lock().unwrap() = next;
+            }
+            let mut report = report(*current)?;
+            // Old clients compare the acknowledgement with their literal null.
+            if legacy_null {
+                report["job_retention_days"] = serde_json::Value::Null;
+            }
+            return Ok(Reply::AgentStatus { report });
         }
         // A request sees either the live directory or the committed history.
         let current = scheduler.policy.read().unwrap();
@@ -153,8 +187,10 @@ pub(crate) fn serve(home: &Path, listen: &str, runtime: &impl Runtime) -> Result
             return Ok(reply);
         }
         match request {
-            Request::AgentStatus => report(*current),
-            Request::SetJobRetention { .. } => unreachable!(),
+            Request::AgentStatus => Ok(Reply::AgentStatus {
+                report: report(*current)?,
+            }),
+            Request::SetLimits { .. } | Request::SetJobRetention { .. } => unreachable!(),
             Request::Stage {
                 ticket,
                 offset,
@@ -166,7 +202,7 @@ pub(crate) fn serve(home: &Path, listen: &str, runtime: &impl Runtime) -> Result
             }
             Request::Begin { manifest } => {
                 let _guard = writer()?;
-                job(&manifest.id)?.begin(manifest, &cache)
+                job(&manifest.id)?.begin(manifest, &cache.lock().unwrap())
             }
             Request::Put {
                 id,
@@ -181,7 +217,7 @@ pub(crate) fn serve(home: &Path, listen: &str, runtime: &impl Runtime) -> Result
                 let guard = writer()?;
                 let active = guard.as_ref().context("agent stopping")?.clone();
                 Ok(Reply::State {
-                    state: job(&id)?.start(active, &scheduler, &cache, false)?,
+                    state: job(&id)?.start(active, &scheduler, &cache.lock().unwrap(), false)?,
                 })
             }
             Request::Status { id } => Ok(Reply::State {
@@ -442,7 +478,7 @@ impl Job {
                 bail!("checksum mismatch for {}, retry submit", item.info.name);
             }
         }
-        let exe = self.work().join(ENTRY);
+        let exe = manifest.program()?.path(&self.work());
         package::check_program(&exe)?;
         for item in &manifest.files {
             if item.role != package::Role::Input
@@ -469,7 +505,7 @@ impl Job {
             Ok(Box::new(move |scheduler| {
                 let _active = active;
                 let created = snapshot.created_at_ms;
-                if let Err(err) = job.execute(snapshot, manifest, scheduler) {
+                if let Err(err) = job.execute(snapshot, manifest, exe, scheduler) {
                     eprintln!("cannot persist job completion: {err:#}");
                 } else if scheduler.policy.read().unwrap().expired(created, now())
                     && let Err(err) = job.retire(now(), scheduler, archive::Owner::Worker)
@@ -486,7 +522,13 @@ impl Job {
         Ok(state)
     }
 
-    fn execute(&self, mut state: State, manifest: Manifest, scheduler: &Scheduler) -> Result<()> {
+    fn execute(
+        &self,
+        mut state: State,
+        manifest: Manifest,
+        exe: PathBuf,
+        scheduler: &Scheduler,
+    ) -> Result<()> {
         if scheduler
             .policy
             .read()
@@ -532,9 +574,20 @@ impl Job {
                 ("runrelay_input_file", input_file),
                 ("runrelay_output_file", output_file),
             ];
+            // A file added outside the manifest must not redirect Command either.
+            #[cfg(windows)]
+            if !exe
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(std::ffi::OsStr::new("exe")))
+            {
+                ensure!(
+                    !exe.with_added_extension("exe").try_exists()?,
+                    "ambiguous Windows executable"
+                );
+            }
             // Windows may keep the inherited spelling on a case-insensitive
             // replacement. Exclude old keys before setting the per-job values.
-            let mut command = Command::new(work.join(ENTRY));
+            let mut command = Command::new(exe);
             command
                 .env_clear()
                 .envs(std::env::vars_os().filter(|(key, _)| {

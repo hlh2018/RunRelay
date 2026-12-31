@@ -8,6 +8,11 @@ fn main() -> io::Result<()> {
     let mode = env::args().nth(1).unwrap();
     let case = fs::read_to_string("inputs/case.txt")?;
     let ticket = format!("{}:{case}", env!("TEST_RELEASE"));
+    // Record the OS-reported process image, independently of argv[0] or the manifest.
+    fs::write(
+        "image.txt",
+        env::current_exe()?.to_string_lossy().as_bytes(),
+    )?;
     fs::write("ticket.txt", &ticket)?;
     println!("accepted {ticket}");
     io::stdout().flush()?;

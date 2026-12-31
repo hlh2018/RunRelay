@@ -15,61 +15,16 @@ struct LogSizes {
     stderr: u64,
 }
 
-// The service may only have write access to jobs/ and cache/. Never rewrite
-// the administrator's limits.json or widen the service's permissions.
-const OVERRIDE: &str = ".retention.json";
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Setting {
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    job_retention_days: Option<u16>,
-}
-
 impl Policy {
-    pub(super) fn load(root: &Path, limits: &Limits) -> Result<Self> {
-        ensure!(files::metadata(root)?.is_dir(), "invalid jobs directory");
-        let path = root.join(OVERRIDE);
-        if path.try_exists()? {
-            let setting: Setting = read_json(&path)?;
-            Limits::validate_days(setting.job_retention_days)?;
-            Ok(Self::Jobs {
-                days: setting.job_retention_days,
-                remote: true,
-            })
-        } else if limits.legacy_retention() {
-            Ok(Self::Legacy {
-                logs: limits.log_retention_days.flatten(),
-                fetched: limits.fetched_retention_days.flatten(),
-            })
-        } else {
-            Ok(Self::Jobs {
-                days: limits.job_retention_days.unwrap_or(Some(30)),
-                remote: false,
-            })
-        }
-    }
-
-    pub(super) fn set(&mut self, root: &Path, days: Option<u16>) -> Result<()> {
-        Limits::validate_days(days)?;
-        ensure!(files::metadata(root)?.is_dir(), "invalid jobs directory");
-        write_json(
-            &root.join(OVERRIDE),
-            &Setting {
-                job_retention_days: days,
-            },
-        )?;
-        *self = Self::Jobs { days, remote: true };
-        Ok(())
-    }
-
     pub(super) fn report(self, report: &mut serde_json::Value) {
-        let (mode, remote, jobs, logs, fetched) = match self {
-            Self::Jobs { days, remote } => ("jobs", remote, days, None, None),
-            Self::Legacy { logs, fetched } => ("legacy", false, None, logs, fetched),
+        let (mode, jobs, logs, fetched) = match self {
+            Self::Jobs { days } => ("jobs", Some(days), None, None),
+            Self::Legacy { logs, fetched } => ("legacy", None, logs, fetched),
         };
         report["retention_mode"] = json!(mode);
-        report["retention_override"] = json!(remote);
+        report["job_retention_any_days"] = json!(true);
+        // Retain the field for older clients. No separate policy overrides limits.json.
+        report["retention_override"] = json!(false);
         report["job_retention_days"] = json!(jobs);
         report["job_retention_basis"] = match self {
             Self::Jobs { .. } => json!("created_at_ms"),
@@ -80,7 +35,7 @@ impl Policy {
     }
 
     pub(super) fn expired(self, created_at_ms: u64, time: u64) -> bool {
-        matches!(self, Self::Jobs { days, .. } if due(created_at_ms, time, days))
+        matches!(self, Self::Jobs { days } if due(created_at_ms, time, days))
     }
 }
 
@@ -144,8 +99,9 @@ fn sweep(root: &Path, scheduler: &Scheduler, warn: impl Fn(&str, &str)) -> Resul
     Ok(())
 }
 
-fn due(at: u64, time: u64, days: Option<u16>) -> bool {
-    days.is_some_and(|d| time.saturating_sub(at) >= u64::from(d) * DAY)
+fn due(at: u64, time: u64, days: u64) -> bool {
+    // Compare elapsed whole days so even the largest accepted value cannot overflow.
+    days != 0 && time.saturating_sub(at) / DAY >= days
 }
 
 impl Job {
@@ -231,7 +187,7 @@ impl Job {
         let Some(finish) = state.finished_at_ms else {
             return Ok(());
         };
-        if due(finish, time, logs) {
+        if logs.is_some_and(|days| due(finish, time, days.into())) {
             let (stdout, stderr, expired) = self.log_sizes()?;
             if !expired {
                 write_json(
@@ -247,13 +203,13 @@ impl Job {
                 }
             }
         }
-        if fetched.is_none() {
+        let Some(days) = fetched else {
             return Ok(());
-        }
+        };
         let Some(r) = self.receipt()? else {
             return Ok(());
         };
-        if !due(r.at.max(finish), time, fetched) {
+        if !due(r.at.max(finish), time, days.into()) {
             return Ok(());
         }
         let list = self.results()?;

@@ -54,21 +54,42 @@ fn invalid_retention_settings_are_rejected_instead_of_enabling_deletion() -> Res
     let tmp = tempfile::tempdir()?;
     for raw in [
         r#"{"job_retention_days":7,"job_retention_days":30}"#,
-        r#"{"job_retention_days":0}"#,
+        r#"{"job_retention_days":0,"fetched_retention_days":7}"#,
         r#"{"job_retention_days":null,"log_retention_days":null}"#,
         r#"{"job_retention_days":-1}"#,
+        r#"{"job_retention_days":0.5}"#,
+        r#"{"job_retention_days":18446744073709551616}"#,
         r#"{"job_retention_days":"7"}"#,
     ] {
         fs::write(tmp.path().join("limits.json"), raw)?;
         assert!(Limits::load(tmp.path()).is_err(), "{raw}");
     }
-    let mut policy = Policy::Jobs {
-        days: None,
-        remote: false,
-    };
-    assert!(policy.set(tmp.path(), Some(365)).is_err());
-    assert!(!tmp.path().join(".retention.json").exists());
     assert!(serde_json::from_str::<Request>(r#"{"op":"set_job_retention"}"#).is_err());
+    Ok(())
+}
+
+#[test]
+fn zero_never_expires_and_other_days_use_full_24_hour_intervals() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let policy = |raw: &str| -> Result<Policy> {
+        fs::write(tmp.path().join("limits.json"), raw)?;
+        Ok(Limits::load(tmp.path())?.policy())
+    };
+    for raw in [
+        "{}",
+        r#"{"job_retention_days":0}"#,
+        r#"{"job_retention_days":null}"#,
+        r#"{"job_retention_days":18446744073709551615}"#,
+    ] {
+        assert!(!policy(raw)?.expired(0, u64::MAX), "{raw}");
+    }
+    for days in [1_u64, 7, 11, 365, 100_000] {
+        let current = policy(&json!({"job_retention_days":days}).to_string())?;
+        let deadline = 123 + days * 86_400_000;
+        assert!(!current.expired(123, 122));
+        assert!(!current.expired(123, deadline - 1));
+        assert!(current.expired(123, deadline));
+    }
     Ok(())
 }
 
@@ -84,7 +105,7 @@ fn stop_seals_existing_connections_and_waits_for_terminal_files() -> Result<()> 
     let home = tmp.path();
     transport::init(home, "client")?;
     transport::init(home, "server")?;
-    let exe = home.join(ENTRY);
+    let exe = home.join(format!("drain{}", std::env::consts::EXE_SUFFIX));
     assert!(
         Command::new("rustc")
             .args(["tests/fixtures/progress.rs", "-o"])
